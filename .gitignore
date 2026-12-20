@@ -1,0 +1,27 @@
+# Python virtual environments & bytecode
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+
+# Environment secrets
+.env
+.env.local
+
+# Runtime SQLite database & generated user artifacts
+backend/object2font.db
+backend/object2font.db-shm
+backend/object2font.db-wal
+backend/uploads/*
+backend/generated/*
+backend/exports/*
+backend/samples/*
+
+# OS & editor files
+.DS_Store
+Thumbs.db
+desktop.ini
+.vscode/
+.idea/

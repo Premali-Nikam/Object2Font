@@ -1,0 +1,10 @@
+backend/.venv
+backend/object2font.db*
+backend/uploads/*
+backend/generated/*
+backend/exports/*
+backend/samples/*
+**/__pycache__
+.git
+.gitignore
+.env
