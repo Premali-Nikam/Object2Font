@@ -8,6 +8,7 @@ import io
 import math
 from pathlib import Path
 from typing import Any
+from urllib.parse import quote
 
 import cv2
 import httpx
@@ -880,6 +881,218 @@ def generate_gemini_character(
         "mask_path": str(out_mask_path),
         "svg_path": str(out_svg_path),
     }
+
+
+def _hex_to_color_name(hex_code: str) -> str:
+    """Convert a hex color into a simple descriptive color word that image models understand reliably."""
+    h = (hex_code or "").lstrip("#")
+    if len(h) != 6:
+        return ""
+    try:
+        r, g, b = int(h[0:2], 16), int(h[2:4], 16), int(h[4:6], 16)
+    except ValueError:
+        return ""
+    hsv = cv2.cvtColor(np.uint8([[[r, g, b]]]), cv2.COLOR_RGB2HSV)[0, 0]
+    hue, sat, val = int(hsv[0]), int(hsv[1]), int(hsv[2])
+    if val < 42:
+        return "black"
+    if sat < 35:
+        return "white" if val > 210 else "silver" if val > 140 else "dark gray"
+    if hue < 10 or hue >= 170:
+        return "crimson red" if val < 150 else "red"
+    if hue < 22:
+        return "orange" if val > 165 else "brown"
+    if hue < 36:
+        return "gold" if sat > 120 else "cream"
+    if hue < 82:
+        return "green" if val > 130 else "dark green"
+    if hue < 102:
+        return "cyan"
+    if hue < 130:
+        return "blue"
+    if hue < 152:
+        return "purple"
+    return "pink"
+
+
+def _build_text_to_image_prompt(char: str, style: dict[str, Any] | None = None) -> str:
+    """Build a crisp letter-first prompt with readable color names (no confusing hex codes)."""
+    style = style or {}
+    material = (style.get("material_label") or "sculptural physical objects").split("/")[0].strip().lower()
+    palette = style.get("palette") or []
+    color_words: list[str] = []
+    for p in palette[:4]:
+        name = _hex_to_color_name(p.get("hex", ""))
+        if name and name not in color_words:
+            color_words.append(name)
+    color_phrase = f" in {' and '.join(color_words[:2])}" if color_words else ""
+
+    if char in UPPERCASE:
+        target = f'uppercase capital letter "{char}"'
+    elif char in LOWERCASE:
+        target = f'lowercase letter "{char}"'
+    elif char in NUMBERS:
+        target = f'number digit "{char}"'
+    else:
+        target = f'symbol "{char}"'
+
+    return (
+        f'Bold 3D {target} made entirely of {material}{color_phrase}, '
+        f"single centered character, straight front view, plain flat solid white background, "
+        f"clean studio lighting, sharp edges, no watermark, no extra text"
+    )
+
+
+def _finalize_external_image(
+    img_bytes: bytes,
+    char: str,
+    source_tag: str,
+    out_image_path: str | Path,
+    out_mask_path: str | Path,
+    out_svg_path: str | Path,
+    settings: dict[str, Any] | None = None,
+    trim_bottom_ratio: float = 0.0,
+) -> dict[str, Any]:
+    """Remove flat white background, crop/normalize, vectorize SVG, and save glyph assets."""
+    settings = settings or {}
+    raw = Image.open(io.BytesIO(img_bytes)).convert("RGBA")
+    if trim_bottom_ratio > 0.0:
+        w, h = raw.size
+        raw = raw.crop((0, 0, w, max(64, int(h * (1.0 - trim_bottom_ratio)))))
+    transparent = remove_background(raw, tolerance=30)
+    normalized = crop_and_normalize(transparent, canvas_size=512, padding_ratio=0.08)
+    save_png(normalized, out_image_path)
+
+    threshold = int(settings.get("vector_threshold", 128))
+    smoothing = float(settings.get("vector_smoothing", 2.0))
+    vec_mask = build_binary_mask(normalized, threshold=threshold, smoothing=smoothing)
+    save_png(Image.fromarray(vec_mask, mode="L"), out_mask_path)
+    svg_str = mask_to_svg(vec_mask, fill_color="#111118")
+    Path(out_svg_path).parent.mkdir(parents=True, exist_ok=True)
+    Path(out_svg_path).write_text(svg_str, encoding="utf-8")
+
+    return {
+        "char": char,
+        "category": char_category(char),
+        "source": source_tag,
+        "image_path": str(out_image_path),
+        "mask_path": str(out_mask_path),
+        "svg_path": str(out_svg_path),
+    }
+
+
+def generate_pollinations_character(
+    char: str,
+    out_image_path: str | Path,
+    out_mask_path: str | Path,
+    out_svg_path: str | Path,
+    style: dict[str, Any] | None = None,
+    settings: dict[str, Any] | None = None,
+    model: str = "flux",
+    api_key: str = "",
+    seed: int = 42,
+) -> dict[str, Any]:
+    """Generate a single object-letter image via Pollinations.ai (free cloud AI, no key required)."""
+    prompt = _build_text_to_image_prompt(char, style)
+    encoded = quote(prompt, safe="")
+    clean_model = (model or "flux").strip()
+
+    if api_key and api_key.strip():
+        url = (
+            f"https://gen.pollinations.ai/image/{encoded}"
+            f"?model={quote(clean_model)}&width=512&height=512&seed={int(seed)}&nologo=true"
+        )
+        headers = {"Authorization": f"Bearer {api_key.strip()}"}
+    else:
+        url = (
+            f"https://image.pollinations.ai/prompt/{encoded}"
+            f"?model={quote(clean_model)}&width=512&height=512&seed={int(seed)}&nologo=true&enhance=false"
+        )
+        headers = {"User-Agent": "Object2Font/1.0"}
+
+    with httpx.Client(timeout=90.0, follow_redirects=True) as client:
+        resp = client.get(url, headers=headers)
+        if resp.status_code == 429:
+            raise RuntimeError("Pollinations.ai public rate limit hit (429). Wait a moment or add an optional key in AI Settings.")
+        if resp.status_code >= 400:
+            raise RuntimeError(f"Pollinations.ai error ({resp.status_code}): {resp.text[:220]}")
+        ctype = (resp.headers.get("content-type") or "").lower()
+        if "image" not in ctype or len(resp.content) < 512:
+            raise RuntimeError("Pollinations.ai did not return an image. Please retry in a few seconds.")
+
+    return _finalize_external_image(
+        resp.content,
+        char=char,
+        source_tag="pollinations",
+        out_image_path=out_image_path,
+        out_mask_path=out_mask_path,
+        out_svg_path=out_svg_path,
+        settings=settings,
+        trim_bottom_ratio=0.0 if (api_key and api_key.strip()) else 0.08,
+    )
+
+
+def generate_huggingface_character(
+    char: str,
+    out_image_path: str | Path,
+    out_mask_path: str | Path,
+    out_svg_path: str | Path,
+    api_key: str,
+    model: str = "black-forest-labs/FLUX.1-schnell",
+    style: dict[str, Any] | None = None,
+    settings: dict[str, Any] | None = None,
+    seed: int | None = None,
+) -> dict[str, Any]:
+    """Generate a single object-letter image via Hugging Face Router Inference API (free token)."""
+    if not api_key or not api_key.strip():
+        raise ValueError("Hugging Face token is not configured. Open AI Settings to add your free hf_... token.")
+
+    prompt = _build_text_to_image_prompt(char, style)
+    clean_model = (model or "black-forest-labs/FLUX.1-schnell").strip()
+    url = f"https://router.huggingface.co/hf-inference/models/{clean_model}"
+    headers = {
+        "Authorization": f"Bearer {api_key.strip()}",
+        "Content-Type": "application/json",
+    }
+    payload: dict[str, Any] = {
+        "inputs": prompt,
+        "parameters": {"width": 512, "height": 512},
+    }
+    if seed is not None:
+        payload["parameters"]["seed"] = int(seed)
+
+    with httpx.Client(timeout=110.0) as client:
+        resp = client.post(url, headers=headers, json=payload)
+        if resp.status_code >= 400:
+            err_msg = resp.text[:240]
+            try:
+                err_json = resp.json()
+                err_msg = err_json.get("error") or err_msg
+            except Exception:
+                pass
+            if resp.status_code == 401:
+                raise RuntimeError("Hugging Face token is invalid or missing Inference permission (401).")
+            if resp.status_code == 403:
+                raise RuntimeError(f"Hugging Face access denied (403). Accept the model license or check token scope: {err_msg}")
+            if resp.status_code == 429:
+                raise RuntimeError(f"Hugging Face rate limit / monthly credits reached (429): {err_msg}")
+            if resp.status_code == 503:
+                raise RuntimeError(f"Model '{clean_model}' is still loading (503). Retry in 20 seconds.")
+            raise RuntimeError(f"Hugging Face error ({resp.status_code}): {err_msg}")
+
+        ctype = (resp.headers.get("content-type") or "").lower()
+        if "image" not in ctype or len(resp.content) < 512:
+            raise RuntimeError(f"Hugging Face did not return image bytes ({ctype}).")
+
+    return _finalize_external_image(
+        resp.content,
+        char=char,
+        source_tag="huggingface",
+        out_image_path=out_image_path,
+        out_mask_path=out_mask_path,
+        out_svg_path=out_svg_path,
+        settings=settings,
+    )
 
 
 def extract_shared_patches(ref_paths: list[str | Path]) -> dict[str, Any]:

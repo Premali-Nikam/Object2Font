@@ -16,7 +16,19 @@ const ALL_CHARS = [
 
 const state = {
   page: 'dashboard',
-  settings: { has_gemini_key: false, gemini_key_masked: '', gemini_model: 'gemini-2.5-flash-image', has_rembg: false, has_potrace: false },
+  settings: {
+    has_gemini_key: false,
+    gemini_key_masked: '',
+    gemini_model: 'gemini-2.5-flash-image',
+    has_hf_token: false,
+    hf_token_masked: '',
+    hf_model: 'black-forest-labs/FLUX.1-schnell',
+    has_pollinations_key: false,
+    pollinations_key_masked: '',
+    pollinations_model: 'flux',
+    has_rembg: false,
+    has_potrace: false,
+  },
   samples: [],
   projects: [],
   activeProject: null,
@@ -500,8 +512,10 @@ function renderGeneratePage() {
         <div class="field" style="margin:0">
           <label>Generation Engine</label>
           <select class="select" id="gen-engine">
-            <option value="local" ${state.genEngine === 'local' ? 'selected' : ''}>Local Texture Synthesis (Instant)</option>
-            <option value="ai" ${state.genEngine === 'ai' ? 'selected' : ''}>Gemini AI API ${state.settings.has_gemini_key ? '(Key Ready)' : '(Setup Required)'}</option>
+            <option value="local" ${state.genEngine === 'local' ? 'selected' : ''}>Local Engine (Free, Exact Match)</option>
+            <option value="pollinations" ${state.genEngine === 'pollinations' ? 'selected' : ''}>Pollinations.ai (Free Cloud AI — No Key)</option>
+            <option value="huggingface" ${state.genEngine === 'huggingface' ? 'selected' : ''}>Hugging Face FLUX ${state.settings.has_hf_token ? '(Token Ready)' : '(Free Token)'}</option>
+            <option value="ai" ${state.genEngine === 'ai' ? 'selected' : ''}>Gemini AI API ${state.settings.has_gemini_key ? '(Key Ready)' : '(Paid Tier)'}</option>
           </select>
         </div>
         <div class="field" style="margin:0">
@@ -987,19 +1001,66 @@ function renderModals() {
             <h2 style="margin:0;font-family:var(--font-display)">AI &amp; Engine Settings</h2>
             <button class="icon-chip" id="modal-close">${icons.x}</button>
           </div>
-          <p class="card-sub">Local Texture Synthesis works offline with zero API keys. To unlock photorealistic AI character generation, add a Google Gemini API key below.</p>
-          <div class="field">
-            <label>Gemini API Key ${state.settings.has_gemini_key ? `<span class="badge badge-mint">Saved: ${esc(state.settings.gemini_key_masked)}</span>` : ''}</label>
-            <input class="input" type="password" id="set-gemini-key" placeholder="AIza... (leave blank to keep existing)" />
+          <p class="card-sub"><strong>Local Engine</strong> and <strong>Pollinations.ai</strong> work completely free with zero API keys. Add optional keys below for <strong>Hugging Face FLUX</strong> (free token) or <strong>Google Gemini</strong> (paid tier).</p>
+
+          <div style="padding:12px 14px;border-radius:12px;background:rgba(52,211,153,0.06);border:1px solid rgba(52,211,153,0.22);margin-bottom:14px">
+            <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:8px">
+              <strong style="font-size:13px">Pollinations.ai</strong>
+              <span class="badge badge-mint">Free • No Key Needed</span>
+            </div>
+            <div class="grid-2">
+              <div class="field" style="margin:0">
+                <label>Model</label>
+                <input class="input" id="set-pol-model" list="pol-models-list" value="${esc(state.settings.pollinations_model || 'flux')}" />
+                <datalist id="pol-models-list">
+                  <option value="flux"></option>
+                  <option value="turbo"></option>
+                  <option value="zimage"></option>
+                </datalist>
+              </div>
+              <div class="field" style="margin:0">
+                <label>API Key (Optional) ${state.settings.has_pollinations_key ? `<span class="badge badge-mint">Saved</span>` : ''}</label>
+                <input class="input" type="password" id="set-pol-key" placeholder="Optional — leave blank for free tier" />
+              </div>
+            </div>
           </div>
-          <div class="field">
-            <label>Gemini Image Model</label>
-            <input class="input" id="set-gemini-model" list="gemini-models-list" value="${esc(state.settings.gemini_model)}" />
-            <datalist id="gemini-models-list">
-              <option value="gemini-2.5-flash-image"></option>
-              <option value="gemini-3.1-flash-lite-image"></option>
-            </datalist>
-            <span style="font-size:11px;color:var(--text-dim)">Recommended: <code>gemini-2.5-flash-image</code> or <code>gemini-3.1-flash-lite-image</code></span>
+
+          <div style="padding:12px 14px;border-radius:12px;background:rgba(139,92,246,0.07);border:1px solid rgba(139,92,246,0.24);margin-bottom:14px">
+            <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:8px">
+              <strong style="font-size:13px">Hugging Face Inference (FLUX)</strong>
+              <span class="badge badge-violet">${state.settings.has_hf_token ? 'Token Saved' : 'Free Token'}</span>
+            </div>
+            <div class="field" style="margin-bottom:8px">
+              <label>Access Token ${state.settings.has_hf_token ? `<span class="badge badge-mint">${esc(state.settings.hf_token_masked)}</span>` : ''}</label>
+              <input class="input" type="password" id="set-hf-token" placeholder="hf_... (from huggingface.co/settings/tokens)" />
+            </div>
+            <div class="field" style="margin:0">
+              <label>Model ID</label>
+              <input class="input" id="set-hf-model" list="hf-models-list" value="${esc(state.settings.hf_model || 'black-forest-labs/FLUX.1-schnell')}" />
+              <datalist id="hf-models-list">
+                <option value="black-forest-labs/FLUX.1-schnell"></option>
+                <option value="stabilityai/stable-diffusion-xl-base-1.0"></option>
+              </datalist>
+            </div>
+          </div>
+
+          <div style="padding:12px 14px;border-radius:12px;background:rgba(255,255,255,0.03);border:1px solid var(--border);margin-bottom:14px">
+            <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:8px">
+              <strong style="font-size:13px">Google Gemini AI (Image-to-Image)</strong>
+              <span class="badge badge-amber">Requires Billing</span>
+            </div>
+            <div class="field" style="margin-bottom:8px">
+              <label>Gemini API Key ${state.settings.has_gemini_key ? `<span class="badge badge-mint">Saved: ${esc(state.settings.gemini_key_masked)}</span>` : ''}</label>
+              <input class="input" type="password" id="set-gemini-key" placeholder="AIza... (leave blank to keep existing)" />
+            </div>
+            <div class="field" style="margin:0">
+              <label>Gemini Image Model</label>
+              <input class="input" id="set-gemini-model" list="gemini-models-list" value="${esc(state.settings.gemini_model)}" />
+              <datalist id="gemini-models-list">
+                <option value="gemini-2.5-flash-image"></option>
+                <option value="gemini-3.1-flash-lite-image"></option>
+              </datalist>
+            </div>
           </div>
           <div class="card" style="padding:12px 14px;margin-bottom:16px;background:rgba(255,255,255,0.03)">
             <div class="kv-row"><span>fontTools (.TTF / .OTF)</span><span class="badge badge-mint">Installed</span></div>
@@ -1092,9 +1153,19 @@ function bindEvents() {
   document.getElementById('modal-save-settings')?.addEventListener('click', async () => {
     const keyInput = document.getElementById('set-gemini-key').value.trim();
     const modelInput = document.getElementById('set-gemini-model').value.trim();
+    const hfTokenInput = document.getElementById('set-hf-token').value.trim();
+    const hfModelInput = document.getElementById('set-hf-model').value.trim();
+    const polKeyInput = document.getElementById('set-pol-key').value.trim();
+    const polModelInput = document.getElementById('set-pol-model').value.trim();
     try {
-      const payload = { gemini_model: modelInput };
+      const payload = {
+        gemini_model: modelInput,
+        hf_model: hfModelInput,
+        pollinations_model: polModelInput,
+      };
       if (keyInput) payload.gemini_api_key = keyInput;
+      if (hfTokenInput) payload.hf_token = hfTokenInput;
+      if (polKeyInput) payload.pollinations_api_key = polKeyInput;
       state.settings = await api.saveSettings(payload);
       closeModals();
       toast('Settings saved!', 'success');
@@ -1248,7 +1319,10 @@ function bindEvents() {
   document.getElementById('gen-engine')?.addEventListener('change', async (e) => {
     state.genEngine = e.target.value;
     if (state.genEngine === 'ai' && !state.settings.has_gemini_key) {
-      toast('Add your Gemini API key in AI Settings to use AI generation.', 'info');
+      toast('Add your Gemini API key in AI Settings (note: requires billing).', 'info');
+      state.showSettingsModal = true;
+    } else if (state.genEngine === 'huggingface' && !state.settings.has_hf_token) {
+      toast('Add your free Hugging Face token (hf_...) in AI Settings.', 'info');
       state.showSettingsModal = true;
     }
     await api.updateProject(state.activeProject.id, { generation_mode: state.genEngine });
@@ -1284,10 +1358,21 @@ function bindEvents() {
     if (state.genEngine === 'ai' && !state.settings.has_gemini_key) {
       state.showSettingsModal = true;
       render();
-      return toast('Please enter a Gemini API key first (or switch to Local Texture Synthesis).', 'error');
+      return toast('Please enter a Gemini API key first (or switch to Local / Pollinations.ai).', 'error');
     }
+    if (state.genEngine === 'huggingface' && !state.settings.has_hf_token) {
+      state.showSettingsModal = true;
+      render();
+      return toast('Please enter your free Hugging Face token (hf_...) first.', 'error');
+    }
+    const busyLabels = {
+      local: 'Synthesizing characters...',
+      pollinations: 'Generating via Pollinations.ai...',
+      huggingface: 'Generating via Hugging Face FLUX...',
+      ai: 'Calling Gemini AI...',
+    };
     try {
-      await setBusy(true, state.genEngine === 'ai' ? 'Calling Gemini AI...' : 'Synthesizing characters...');
+      await setBusy(true, busyLabels[state.genEngine] || 'Generating...');
       const res = await api.generate(state.activeProject.id, {
         charset: state.genCharset,
         mode: state.genEngine,

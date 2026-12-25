@@ -1163,7 +1163,9 @@ input[type="range"]::-webkit-slider-thumb {
 
 .modal {
   width: 100%;
-  max-width: 520px;
+  max-width: 560px;
+  max-height: 90vh;
+  overflow-y: auto;
   border-radius: var(--radius-lg);
   background: #141524;
   border: 1px solid var(--border-strong);

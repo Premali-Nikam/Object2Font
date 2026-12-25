@@ -21,7 +21,9 @@ from .services.character_generator import (
     char_category,
     extract_shared_patches,
     generate_gemini_character,
+    generate_huggingface_character,
     generate_local_character,
+    generate_pollinations_character,
     safe_char_filename,
 )
 from .services.font_builder import build_fonts, export_asset_zip
@@ -98,6 +100,22 @@ def _get_gemini_model() -> str:
     if not saved or saved in RETIRED_GEMINI_MODELS:
         return DEFAULT_GEMINI_MODEL
     return saved
+
+
+def _get_hf_token() -> str:
+    return db.get_setting("hf_token", "") or os.environ.get("HF_TOKEN", "")
+
+
+def _get_hf_model() -> str:
+    return (db.get_setting("hf_model", "black-forest-labs/FLUX.1-schnell") or "").strip() or "black-forest-labs/FLUX.1-schnell"
+
+
+def _get_pollinations_key() -> str:
+    return db.get_setting("pollinations_api_key", "") or os.environ.get("POLLINATIONS_API_KEY", "")
+
+
+def _get_pollinations_model() -> str:
+    return (db.get_setting("pollinations_model", "flux") or "").strip() or "flux"
 
 
 def _mask_key(key: str) -> str:
@@ -180,6 +198,10 @@ def _decorate_project(project: dict[str, Any]) -> dict[str, Any]:
 class SettingsPayload(BaseModel):
     gemini_api_key: str | None = None
     gemini_model: str | None = None
+    hf_token: str | None = None
+    hf_model: str | None = None
+    pollinations_api_key: str | None = None
+    pollinations_model: str | None = None
 
 
 class CreateProjectPayload(BaseModel):
@@ -239,16 +261,28 @@ def health() -> dict[str, Any]:
         "has_potrace": HAS_POTRACE,
         "has_gemini_key": bool(_get_gemini_key()),
         "gemini_model": _get_gemini_model(),
+        "has_hf_token": bool(_get_hf_token()),
+        "hf_model": _get_hf_model(),
+        "has_pollinations_key": bool(_get_pollinations_key()),
+        "pollinations_model": _get_pollinations_model(),
     }
 
 
 @app.get("/api/settings")
 def get_settings() -> dict[str, Any]:
     key = _get_gemini_key()
+    hf = _get_hf_token()
+    pol = _get_pollinations_key()
     return {
         "has_gemini_key": bool(key),
         "gemini_key_masked": _mask_key(key),
         "gemini_model": _get_gemini_model(),
+        "has_hf_token": bool(hf),
+        "hf_token_masked": _mask_key(hf),
+        "hf_model": _get_hf_model(),
+        "has_pollinations_key": bool(pol),
+        "pollinations_key_masked": _mask_key(pol),
+        "pollinations_model": _get_pollinations_model(),
         "has_rembg": HAS_REMBG,
         "has_potrace": HAS_POTRACE,
     }
@@ -260,6 +294,14 @@ def save_settings(payload: SettingsPayload) -> dict[str, Any]:
         db.set_setting("gemini_api_key", payload.gemini_api_key.strip())
     if payload.gemini_model is not None and payload.gemini_model.strip():
         db.set_setting("gemini_model", payload.gemini_model.strip())
+    if payload.hf_token is not None:
+        db.set_setting("hf_token", payload.hf_token.strip())
+    if payload.hf_model is not None and payload.hf_model.strip():
+        db.set_setting("hf_model", payload.hf_model.strip())
+    if payload.pollinations_api_key is not None:
+        db.set_setting("pollinations_api_key", payload.pollinations_api_key.strip())
+    if payload.pollinations_model is not None and payload.pollinations_model.strip():
+        db.set_setting("pollinations_model", payload.pollinations_model.strip())
     return get_settings()
 
 
@@ -517,6 +559,11 @@ def generate_characters(project_id: str, payload: GeneratePayload) -> dict[str, 
     cached_patches = extract_shared_patches(ref_paths) if mode == "local" else None
     api_key = _get_gemini_key()
     model = _get_gemini_model()
+    hf_token = _get_hf_token()
+    hf_model = _get_hf_model()
+    pol_key = _get_pollinations_key()
+    pol_model = _get_pollinations_model()
+    project_seed = (abs(hash(project_id)) % 900000) + 100
 
     generated: list[str] = []
     errors: list[dict[str, str]] = []
@@ -537,6 +584,30 @@ def generate_characters(project_id: str, payload: GeneratePayload) -> dict[str, 
                     model=model,
                     style=style,
                     settings=settings,
+                )
+            elif mode == "pollinations":
+                res = generate_pollinations_character(
+                    char=ch,
+                    out_image_path=img_p,
+                    out_mask_path=mask_p,
+                    out_svg_path=svg_p,
+                    style=style,
+                    settings=settings,
+                    model=pol_model,
+                    api_key=pol_key,
+                    seed=project_seed,
+                )
+            elif mode == "huggingface":
+                res = generate_huggingface_character(
+                    char=ch,
+                    out_image_path=img_p,
+                    out_mask_path=mask_p,
+                    out_svg_path=svg_p,
+                    api_key=hf_token,
+                    model=hf_model,
+                    style=style,
+                    settings=settings,
+                    seed=project_seed,
                 )
             else:
                 res = generate_local_character(
@@ -576,8 +647,8 @@ def generate_characters(project_id: str, payload: GeneratePayload) -> dict[str, 
             generated.append(ch)
         except Exception as exc:
             errors.append({"char": ch, "error": str(exc)})
-            if mode == "ai" and len(generated) == 0:
-                # Fail fast if AI key/model is invalid so user sees error right away
+            if mode in {"ai", "pollinations", "huggingface"} and len(generated) == 0:
+                # Fail fast if cloud provider key/quota/rate-limit rejects immediately
                 break
 
     # Automatically rebuild TTF/OTF whenever characters are generated
@@ -633,6 +704,30 @@ def regenerate_single_glyph(project_id: str, payload: RegenGlyphPayload) -> dict
             model=_get_gemini_model(),
             style=style,
             settings=settings,
+        )
+    elif mode == "pollinations":
+        res = generate_pollinations_character(
+            char=ch,
+            out_image_path=img_p,
+            out_mask_path=mask_p,
+            out_svg_path=svg_p,
+            style=style,
+            settings=settings,
+            model=_get_pollinations_model(),
+            api_key=_get_pollinations_key(),
+            seed=random.randint(1, 999999),
+        )
+    elif mode == "huggingface":
+        res = generate_huggingface_character(
+            char=ch,
+            out_image_path=img_p,
+            out_mask_path=mask_p,
+            out_svg_path=svg_p,
+            api_key=_get_hf_token(),
+            model=_get_hf_model(),
+            style=style,
+            settings=settings,
+            seed=random.randint(1, 999999),
         )
     else:
         res = generate_local_character(
