@@ -357,6 +357,289 @@ def _apply_3d_relief_and_shadow(
     return Image.alpha_composite(shadow_layer, fg_img)
 
 
+def _compute_tubular_height_and_normals(mask: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """Compute inflated 3D tubular height field (0..1) and unit surface normals (nx, ny) for a binary mask."""
+    bin_mask = (mask > 100).astype(np.uint8)
+    dist = cv2.distanceTransform(bin_mask, cv2.DIST_L2, 5).astype(np.float32)
+    fg = bin_mask > 0
+    if not np.any(fg):
+        z = np.zeros_like(dist)
+        return z, z, z, fg
+
+    # Use 96th percentile as tube radius so wide junctions don't flatten slender strokes
+    max_d = max(1.0, float(np.percentile(dist[fg], 96)))
+    d_norm = np.clip(dist / max_d, 0.0, 1.0)
+    # Softly smooth distance transform first to eliminate sharp medial-axis creases on corners (B, S, E)
+    d_smooth = cv2.GaussianBlur(d_norm, (15, 15), 4.0)
+    # Spherical/inflated profile makes tube edges curve steeply like real 3D chrome/balloons
+    height = np.sqrt(np.clip(1.0 - (1.0 - np.clip(d_smooth, 0.0, 1.0)) ** 2, 0.0, 1.0))
+    # Smooth gently to keep highlights glossy & continuous
+    ksize = max(7, int(round(max_d * 0.55)) | 1)
+    ksize = min(23, ksize)
+    height_smooth = cv2.GaussianBlur(height, (ksize, ksize), max(1.8, ksize * 0.28))
+
+    gx = cv2.Sobel(height_smooth, cv2.CV_32F, 1, 0, ksize=5)
+    gy = cv2.Sobel(height_smooth, cv2.CV_32F, 0, 1, ksize=5)
+    # Scale z component to match apparent curvature steepness
+    gz = np.full_like(gx, float(np.percentile(np.hypot(gx[fg], gy[fg]), 68)) * 0.55 + 1e-4)
+    mag = np.sqrt(gx * gx + gy * gy + gz * gz) + 1e-6
+    nx = -gx / mag
+    ny = -gy / mag
+    return height_smooth, nx, ny, fg
+
+
+def _fill_sparse_grid(accum: np.ndarray, weights: np.ndarray, sigma: float = 2.0) -> np.ndarray:
+    """Normalized Gaussian convolution to smoothly fill sparse MatCap normal bins."""
+    w_blur = cv2.GaussianBlur(weights, (0, 0), sigmaX=sigma, sigmaY=sigma)
+    out = np.zeros_like(accum)
+    valid = w_blur > 1e-4
+    for c in range(accum.shape[2]):
+        c_blur = cv2.GaussianBlur(accum[:, :, c], (0, 0), sigmaX=sigma, sigmaY=sigma)
+        out[:, :, c] = np.where(valid, c_blur / np.maximum(w_blur, 1e-4), 0.0)
+    return out
+
+
+def extract_material_profile(ref_paths: list[str | Path]) -> dict[str, Any]:
+    """Extract exact vertical LAB gradient, 2D normal-mapped MatCap reflections, and texture patches."""
+    patches, mean_rgb = _extract_object_patches(ref_paths)
+
+    grad_bins = 128
+    grad_samples: list[list[np.ndarray]] = [[] for _ in range(grad_bins)]
+
+    mc_size = 65
+    mc_accum = np.zeros((mc_size, mc_size, 3), dtype=np.float32)
+    mc_weights = np.zeros((mc_size, mc_size), dtype=np.float32)
+
+    rad_bins = 48
+    rad_accum = np.zeros((rad_bins, 3), dtype=np.float32)
+    rad_weights = np.zeros((rad_bins,), dtype=np.float32)
+
+    all_specular_strength: list[float] = []
+    all_highfreq: list[float] = []
+    all_stroke_ratios: list[float] = []
+
+    ref_lab_list: list[tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]] = []
+
+    for ref_p in ref_paths:
+        p = Path(ref_p)
+        if not p.exists():
+            continue
+        rgba = np.array(load_rgba(p).resize((512, 512), Image.Resampling.LANCZOS), dtype=np.uint8)
+        alpha = rgba[:, :, 3]
+        fg_raw = alpha > 170
+        if np.count_nonzero(fg_raw) < 120:
+            continue
+
+        # Tight bounding box so vertical gradient spans 0.0 (top) -> 1.0 (bottom) of the letter itself
+        ys, xs = np.where(fg_raw)
+        y0, y1 = int(ys.min()), int(ys.max())
+        x0, x1 = int(xs.min()), int(xs.max())
+        bh = max(1, y1 - y0)
+        bw = max(1, x1 - x0)
+
+        crop_rgb = rgba[y0 : y1 + 1, x0 : x1 + 1, :3]
+        crop_mask = (alpha[y0 : y1 + 1, x0 : x1 + 1] > 170).astype(np.uint8) * 255
+        crop_lab = cv2.cvtColor(crop_rgb, cv2.COLOR_RGB2LAB).astype(np.float32)
+
+        h_field, nx, ny, fg = _compute_tubular_height_and_normals(crop_mask)
+        if not np.any(fg):
+            continue
+
+        # Distance transform gives stroke thickness ratio
+        dt = cv2.distanceTransform((crop_mask > 100).astype(np.uint8), cv2.DIST_L2, 3)
+        all_stroke_ratios.append(float(np.percentile(dt[fg], 88) * 2.0) / max(bw, bh))
+
+        # Collect row colors to compute exact robust median vertical gradient
+        ch, cw = crop_lab.shape[:2]
+        for row in range(ch):
+            row_fg = fg[row]
+            if np.count_nonzero(row_fg) < 4:
+                continue
+            b = int(min(grad_bins - 1, max(0, round((row / max(1, ch - 1)) * (grad_bins - 1)))))
+            grad_samples[b].append(crop_lab[row, row_fg])
+
+        # Track glossiness: require true metallic/glass contrast (bright highlights + darker mid/rims)
+        # so matte white flowers/daisies don't falsely look like specular chrome!
+        L_vals = crop_lab[:, :, 0][fg]
+        spec_ratio = float(np.mean(L_vals > 235))
+        dark_rim_ratio = float(np.mean(L_vals < 115))
+        l_std = float(np.std(L_vals))
+        all_specular_strength.append(
+            min(1.0, spec_ratio * (1.0 if dark_rim_ratio > 0.03 else 0.15) + (dark_rim_ratio * 0.45 if l_std > 32 else 0.0))
+        )
+
+        gray = cv2.cvtColor(crop_rgb, cv2.COLOR_RGB2GRAY).astype(np.float32)
+        hp = gray - cv2.GaussianBlur(gray, (5, 5), 1.2)
+        all_highfreq.append(float(np.std(hp[fg])))
+
+        ref_lab_list.append((crop_lab, h_field, nx, ny, fg))
+
+    # Build smooth robust median vertical gradient in LAB space
+    gradient_lab = np.zeros((grad_bins, 3), dtype=np.float32)
+    valid_idx = []
+    for b in range(grad_bins):
+        if grad_samples[b]:
+            pts = np.concatenate(grad_samples[b], axis=0)
+            gradient_lab[b] = np.median(pts, axis=0)
+            valid_idx.append(b)
+
+    if not valid_idx:
+        mean_lab = cv2.cvtColor(np.uint8([[mean_rgb]]), cv2.COLOR_RGB2LAB)[0, 0].astype(np.float32)
+        gradient_lab[:] = mean_lab
+    else:
+        vi = np.array(valid_idx, dtype=np.float32)
+        all_i = np.arange(grad_bins, dtype=np.float32)
+        for c in range(3):
+            gradient_lab[:, c] = np.interp(all_i, vi, gradient_lab[valid_idx, c])
+        # Stronger vertical smoothing prevents A's horizontal crossbar from printing a stripe across B/O/S!
+        gradient_lab = cv2.GaussianBlur(gradient_lab[:, None, :], (1, 25), 6.0)[:, 0, :]
+
+    # Measure top-to-bottom color gradient strength
+    top_col = np.median(gradient_lab[: grad_bins // 4], axis=0)
+    bot_col = np.median(gradient_lab[-grad_bins // 4 :], axis=0)
+    gradient_strength = float(np.linalg.norm(top_col - bot_col))
+
+    # Second pass: extract exact illumination/highlight/reflection MatCap deltas relative to vertical gradient
+    for crop_lab, h_field, nx, ny, fg in ref_lab_list:
+        ch = crop_lab.shape[0]
+        row_t = np.linspace(0.0, grad_bins - 1, ch, dtype=np.float32)
+        row_idx = np.clip(np.round(row_t).astype(np.int32), 0, grad_bins - 1)
+        base_lab = gradient_lab[row_idx][:, None, :]  # (ch, 1, 3)
+
+        delta_lab = crop_lab - base_lab
+        # Clip extreme watermark speckles gently while keeping real chrome highlights/dark creases
+        delta_lab[:, :, 0] = np.clip(delta_lab[:, :, 0], -155.0, 145.0)
+        delta_lab[:, :, 1] = np.clip(delta_lab[:, :, 1], -48.0, 48.0)
+        delta_lab[:, :, 2] = np.clip(delta_lab[:, :, 2], -48.0, 48.0)
+
+        # Bin into 2D MatCap by surface normal (nx, ny)
+        bx = np.clip(np.round((nx[fg] * 0.5 + 0.5) * (mc_size - 1)).astype(np.int32), 0, mc_size - 1)
+        by = np.clip(np.round((ny[fg] * 0.5 + 0.5) * (mc_size - 1)).astype(np.int32), 0, mc_size - 1)
+        d_fg = delta_lab[fg]
+
+        for c in range(3):
+            np.add.at(mc_accum[:, :, c], (by, bx), d_fg[:, c])
+        np.add.at(mc_weights, (by, bx), 1.0)
+
+        # Also bin by normalized tube height (Fresnel rim -> bright band -> inner core)
+        rb = np.clip(np.round(h_field[fg] * (rad_bins - 1)).astype(np.int32), 0, rad_bins - 1)
+        for c in range(3):
+            np.add.at(rad_accum[:, c], rb, d_fg[:, c])
+        np.add.at(rad_weights, rb, 1.0)
+
+    # Multi-scale MatCap fill: crisp tight map for dense normals + wide smooth map for gaps
+    mc_sharp = _fill_sparse_grid(mc_accum, mc_weights, sigma=1.15)
+    mc_broad = _fill_sparse_grid(mc_accum, mc_weights, sigma=4.2)
+    density = cv2.GaussianBlur(mc_weights, (0, 0), sigmaX=1.2, sigmaY=1.2)
+    blend = np.clip(density / 8.0, 0.0, 1.0)[:, :, None]
+    matcap_delta = mc_sharp * blend + mc_broad * (1.0 - blend)
+
+    # Fill 1D radial fallback
+    radial_delta = np.zeros_like(rad_accum)
+    r_valid = np.where(rad_weights > 0)[0]
+    if len(r_valid) > 0:
+        ri = np.arange(rad_bins, dtype=np.float32)
+        for c in range(3):
+            vals = rad_accum[r_valid, c] / np.maximum(rad_weights[r_valid], 1.0)
+            radial_delta[:, c] = np.interp(ri, r_valid.astype(np.float32), vals)
+        radial_delta = cv2.GaussianBlur(radial_delta[:, None, :], (1, 5), 1.2)[:, 0, :]
+
+    spec_score = float(np.mean(all_specular_strength)) if all_specular_strength else 0.0
+    hf_score = float(np.mean(all_highfreq)) if all_highfreq else 20.0
+    stroke_ratio = float(np.mean(all_stroke_ratios)) if all_stroke_ratios else 0.21
+
+    # Detect glossy/gradient/3D materials automatically (chrome, balloons, glass, metallic, neon, smooth clay)
+    use_matcap_auto = (gradient_strength >= 18.0) or (spec_score >= 0.10 and hf_score < 13.5)
+
+    return {
+        "patches": patches,
+        "mean_rgb": mean_rgb,
+        "gradient_lab": gradient_lab,
+        "matcap_delta": matcap_delta,
+        "radial_delta": radial_delta,
+        "gradient_strength": round(gradient_strength, 2),
+        "specular_score": round(spec_score, 3),
+        "highfreq_score": round(hf_score, 2),
+        "stroke_ratio": round(stroke_ratio, 3),
+        "recommended_transfer": "matcap" if use_matcap_auto else "patch",
+    }
+
+
+def _synthesize_matcap_surface(
+    mask: np.ndarray,
+    profile: dict[str, Any],
+    bevel_strength: float = 0.72,
+    texture_scale: float = 1.0,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Render target letter mask using the reference letter's EXACT vertical gradient & MatCap highlights."""
+    h, w = mask.shape
+    ys, xs = np.where(mask > 100)
+    if len(xs) == 0:
+        return np.zeros((h, w, 3), dtype=np.uint8), mask
+
+    # Smoothly round/puff the letter silhouette so corners curve like real 3D objects/balloons
+    puff = max(3, min(11, int(round(4 + bevel_strength * 5))))
+    if puff % 2 == 0:
+        puff += 1
+    blurred = cv2.GaussianBlur(mask, (puff * 2 + 1, puff * 2 + 1), puff * 0.75)
+    smooth_mask = (blurred >= 118).astype(np.uint8) * 255
+
+    height, nx, ny, fg = _compute_tubular_height_and_normals(smooth_mask)
+    ys, xs = np.where(fg)
+    y0, y1 = int(ys.min()), int(ys.max())
+    bh = max(1.0, float(y1 - y0))
+
+    gradient_lab = profile["gradient_lab"]
+    matcap_delta = profile["matcap_delta"]
+    radial_delta = profile["radial_delta"]
+    g_len = gradient_lab.shape[0]
+    mc_size = matcap_delta.shape[0]
+    r_len = radial_delta.shape[0]
+
+    # Map every target row y strictly to the reference's top-to-bottom gradient (purple top -> pink mid -> coral bottom!)
+    row_t = np.clip((np.arange(h, dtype=np.float32) - y0) / bh, 0.0, 1.0) * (g_len - 1)
+    row_lo = np.floor(row_t).astype(np.int32)
+    row_hi = np.minimum(g_len - 1, row_lo + 1)
+    row_frac = (row_t - row_lo)[:, None]
+    base_rows = gradient_lab[row_lo] * (1.0 - row_frac) + gradient_lab[row_hi] * row_frac  # (h, 3)
+    out_lab = np.broadcast_to(base_rows[:, None, :], (h, w, 3)).copy()
+
+    # Sample the EXACT 2D MatCap reflection map using target surface normals (nx, ny)
+    # Slightly stretch normal sampling with texture_scale for tighter/broader chrome bands
+    norm_gain = float(max(0.75, min(1.35, 0.92 + (texture_scale - 1.0) * 0.35)))
+    map_x = np.clip((nx * norm_gain * 0.5 + 0.5) * (mc_size - 1), 0.0, mc_size - 1.001).astype(np.float32)
+    map_y = np.clip((ny * norm_gain * 0.5 + 0.5) * (mc_size - 1), 0.0, mc_size - 1.001).astype(np.float32)
+    mc_sampled = cv2.remap(matcap_delta, map_x, map_y, interpolation=cv2.INTER_CUBIC, borderMode=cv2.BORDER_REPLICATE)
+
+    # Sample 1D radial Fresnel tube curve (bright center ridge + crisp dark reflection rim)
+    h_idx = np.clip(height * (r_len - 1), 0.0, r_len - 1.001)
+    h_lo = np.floor(h_idx).astype(np.int32)
+    h_hi = np.minimum(r_len - 1, h_lo + 1)
+    h_frac = (h_idx - h_lo)[:, :, None]
+    rad_sampled = radial_delta[h_lo] * (1.0 - h_frac) + radial_delta[h_hi] * h_frac
+
+    # Combine exact directional MatCap + radial Fresnel rim profile scaled by user's Bevel/Gloss slider
+    highlight_gain = 0.65 + bevel_strength * 0.85
+    combined_delta = (mc_sampled * 0.72 + rad_sampled * 0.34) * highlight_gain
+    out_lab[fg] += combined_delta[fg]
+
+    # Add subtle crisp key-light specular glint matching top-left chrome sheen
+    lx, ly, lz = -0.45, -0.58, 0.68
+    nz = np.sqrt(np.clip(1.0 - nx * nx - ny * ny, 0.0, 1.0))
+    ndotl = np.clip(nx * lx + ny * ly + nz * lz, 0.0, 1.0)
+    spec_power = 28.0
+    glint = (ndotl ** spec_power) * float(profile.get("specular_score", 0.1)) * bevel_strength * 145.0
+    glint = np.clip(glint, 0.0, 52.0)
+    out_lab[:, :, 0] += glint
+
+    out_lab[:, :, 0] = np.clip(out_lab[:, :, 0], 0.0, 255.0)
+    out_lab[:, :, 1] = np.clip(out_lab[:, :, 1], 0.0, 255.0)
+    out_lab[:, :, 2] = np.clip(out_lab[:, :, 2], 0.0, 255.0)
+
+    rgb = cv2.cvtColor(out_lab.astype(np.uint8), cv2.COLOR_LAB2RGB)
+    return rgb, smooth_mask
+
+
 def generate_local_character(
     char: str,
     ref_paths: list[str | Path],
@@ -366,9 +649,14 @@ def generate_local_character(
     style: dict[str, Any] | None = None,
     settings: dict[str, Any] | None = None,
     variation_seed: int | None = None,
-    cached_patches: tuple[list[np.ndarray], np.ndarray] | None = None,
+    cached_patches: dict[str, Any] | tuple[list[np.ndarray], np.ndarray] | None = None,
 ) -> dict[str, Any]:
-    """Generate a single object-textured character locally without any external API."""
+    """Generate a single object-textured character locally without any external API.
+
+    Automatically chooses between:
+    - Exact Gradient + 3D MatCap Highlight Transfer (glossy/metallic/balloon/glass/gradient samples)
+    - Crisp Alpha-Over Object Patch Layering (floral/leaf/wood/pebble/textured samples)
+    """
     style = style or {}
     settings = settings or {}
     metrics = style.get("metrics") or {}
@@ -376,12 +664,28 @@ def generate_local_character(
     base_seed = int(hashlib.md5(char.encode("utf-8")).hexdigest()[:8], 16)
     seed = base_seed if variation_seed is None else (base_seed ^ variation_seed)
 
-    # Blend user slider with measured sample organic roughness
+    # Load or reuse precomputed material profile
+    if isinstance(cached_patches, dict):
+        profile = cached_patches
+    elif isinstance(cached_patches, tuple):
+        profile = extract_material_profile(ref_paths)
+    else:
+        profile = extract_material_profile(ref_paths)
+
+    requested_mode = str(settings.get("transfer_mode", "auto")).lower()
+    if requested_mode == "matcap":
+        use_matcap = True
+    elif requested_mode == "patch":
+        use_matcap = False
+    else:
+        use_matcap = profile["recommended_transfer"] == "matcap"
+
+    # Blend user slider with measured sample organic roughness (keep glossy MatCap letters super clean!)
     ref_rough = float(metrics.get("organic_irregularity", 0.42))
     user_rough = float(settings.get("organic_roughness", 0.45))
-    roughness = max(0.0, min(1.0, 0.45 * ref_rough + 0.55 * user_rough))
+    roughness = max(0.0, min(1.0, (0.25 * ref_rough + 0.15 * user_rough) if use_matcap else (0.45 * ref_rough + 0.55 * user_rough)))
 
-    ref_weight = float(metrics.get("stroke_weight", 0.21))
+    ref_weight = float(metrics.get("stroke_weight", profile.get("stroke_ratio", 0.21)))
     stroke_scale = max(0.85, min(1.30, 0.90 + ref_weight * 0.85))
     texture_scale = float(settings.get("texture_scale", 1.0))
     bevel_strength = float(settings.get("bevel_strength", 0.55))
@@ -390,11 +694,6 @@ def generate_local_character(
     smoothing = float(settings.get("vector_smoothing", 2.0))
 
     canvas_size = 512
-    if cached_patches is not None:
-        patches, mean_rgb = cached_patches
-    else:
-        patches, mean_rgb = _extract_object_patches(ref_paths)
-
     mask = _render_char_mask(
         char=char,
         size=canvas_size,
@@ -402,19 +701,38 @@ def generate_local_character(
         stroke_scale=stroke_scale,
         seed=seed,
     )
-    surface = _synthesize_texture_surface(
-        mask=mask,
-        patches=patches,
-        mean_rgb=mean_rgb,
-        texture_scale=texture_scale,
-        seed=seed + 17,
-    )
-    final_img = _apply_3d_relief_and_shadow(
-        surface_rgb=surface,
-        mask=mask,
-        bevel_strength=bevel_strength,
-        shadow_strength=shadow_strength,
-    )
+
+    if use_matcap:
+        surface, final_mask = _synthesize_matcap_surface(
+            mask=mask,
+            profile=profile,
+            bevel_strength=bevel_strength,
+            texture_scale=texture_scale,
+        )
+        # MatCap already embeds the reference letter's exact highlights/reflections — only add drop shadow!
+        final_img = _apply_3d_relief_and_shadow(
+            surface_rgb=surface,
+            mask=final_mask,
+            bevel_strength=0.0,
+            shadow_strength=shadow_strength,
+        )
+        mask = final_mask
+        src_tag = "matcap"
+    else:
+        surface = _synthesize_texture_surface(
+            mask=mask,
+            patches=profile["patches"],
+            mean_rgb=profile["mean_rgb"],
+            texture_scale=texture_scale,
+            seed=seed + 17,
+        )
+        final_img = _apply_3d_relief_and_shadow(
+            surface_rgb=surface,
+            mask=mask,
+            bevel_strength=bevel_strength,
+            shadow_strength=shadow_strength,
+        )
+        src_tag = "local"
 
     save_png(final_img, out_image_path)
 
@@ -435,7 +753,7 @@ def generate_local_character(
     return {
         "char": char,
         "category": char_category(char),
-        "source": "local",
+        "source": src_tag,
         "image_path": str(out_image_path),
         "mask_path": str(out_mask_path),
         "svg_path": str(out_svg_path),
@@ -552,6 +870,6 @@ def generate_gemini_character(
     }
 
 
-def extract_shared_patches(ref_paths: list[str | Path]) -> tuple[list[np.ndarray], np.ndarray]:
-    """Convenience wrapper to precompute patches once when generating a batch of characters."""
-    return _extract_object_patches(ref_paths)
+def extract_shared_patches(ref_paths: list[str | Path]) -> dict[str, Any]:
+    """Convenience wrapper to precompute the full gradient + MatCap + patch profile once per batch."""
+    return extract_material_profile(ref_paths)

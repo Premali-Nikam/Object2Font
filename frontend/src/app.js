@@ -525,14 +525,22 @@ function renderGeneratePage() {
         </button>
       </div>
 
-      <div class="grid-3" style="margin-top:16px;padding-top:14px;border-top:1px solid var(--border)">
+      <div class="grid-4" style="margin-top:16px;padding-top:14px;border-top:1px solid var(--border)">
         <div class="field" style="margin:0">
-          <label>Object Texture Scale <span class="val-badge">${Number(s.texture_scale ?? 1.0).toFixed(2)}x</span></label>
+          <label>Material Transfer Mode</label>
+          <select class="select" id="param-transfer">
+            <option value="auto" ${(s.transfer_mode || 'auto') === 'auto' ? 'selected' : ''}>Auto Detect (Recommended)</option>
+            <option value="matcap" ${s.transfer_mode === 'matcap' ? 'selected' : ''}>3D Glossy &amp; Gradient (Exact Match)</option>
+            <option value="patch" ${s.transfer_mode === 'patch' ? 'selected' : ''}>Object Texture Patch (Floral/Leaf/Wood)</option>
+          </select>
+        </div>
+        <div class="field" style="margin:0">
+          <label>Texture / Band Scale <span class="val-badge">${Number(s.texture_scale ?? 1.0).toFixed(2)}x</span></label>
           <input type="range" id="param-texscale" min="0.6" max="1.7" step="0.05" value="${s.texture_scale ?? 1.0}" />
         </div>
         <div class="field" style="margin:0">
-          <label>3D Bevel Relief <span class="val-badge">${Math.round((s.bevel_strength ?? 0.55) * 100)}%</span></label>
-          <input type="range" id="param-bevel" min="0" max="1" step="0.05" value="${s.bevel_strength ?? 0.55}" />
+          <label>Highlight / Bevel <span class="val-badge">${Math.round((s.bevel_strength ?? 0.65) * 100)}%</span></label>
+          <input type="range" id="param-bevel" min="0" max="1" step="0.05" value="${s.bevel_strength ?? 0.65}" />
         </div>
         <div class="field" style="margin:0">
           <label>Studio Drop Shadow <span class="val-badge">${Math.round((s.shadow_strength ?? 0.45) * 100)}%</span></label>
@@ -1262,6 +1270,10 @@ function bindEvents() {
   bindParamSlider('param-texscale', 'texture_scale', (v) => `${v.toFixed(2)}x`);
   bindParamSlider('param-bevel', 'bevel_strength', (v) => `${Math.round(v * 100)}%`);
   bindParamSlider('param-shadow', 'shadow_strength', (v) => `${Math.round(v * 100)}%`);
+  document.getElementById('param-transfer')?.addEventListener('change', async (e) => {
+    const next = { ...(state.activeProject.settings || {}), transfer_mode: e.target.value };
+    state.activeProject = await api.updateProject(state.activeProject.id, { settings: next });
+  });
 
   document.getElementById('btn-generate')?.addEventListener('click', async () => {
     if (state.genEngine === 'ai' && !state.settings.has_gemini_key) {
