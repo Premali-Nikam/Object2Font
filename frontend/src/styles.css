@@ -1179,6 +1179,7 @@ input[type="range"]::-webkit-slider-thumb {
   flex-direction: column;
   gap: 10px;
   z-index: 80;
+  max-width: min(440px, calc(100vw - 32px));
 }
 
 .toast {
@@ -1187,12 +1188,27 @@ input[type="range"]::-webkit-slider-thumb {
   background: #191b2d;
   border: 1px solid var(--border-strong);
   box-shadow: var(--shadow-lg);
-  font-size: 13.5px;
+  font-size: 13px;
+  line-height: 1.45;
   display: flex;
-  align-items: center;
+  align-items: flex-start;
   gap: 10px;
   min-width: 240px;
+  max-width: 100%;
+  word-break: break-word;
   animation: slideIn 0.2s ease;
+}
+
+.toast svg {
+  width: 18px;
+  height: 18px;
+  flex-shrink: 0;
+  margin-top: 1px;
+}
+
+.toast span {
+  min-width: 0;
+  flex: 1;
 }
 
 .toast.error {

@@ -84,8 +84,20 @@ def _get_gemini_key() -> str:
     return db.get_setting("gemini_api_key", "") or os.environ.get("GEMINI_API_KEY", "")
 
 
+RETIRED_GEMINI_MODELS = {
+    "gemini-2.0-flash-exp-image-generation",
+    "gemini-2.0-flash-preview-image-generation",
+    "gemini-2.5-flash-image-preview",
+    "gemini-3.1-flash-image-preview",
+}
+DEFAULT_GEMINI_MODEL = "gemini-2.5-flash-image"
+
+
 def _get_gemini_model() -> str:
-    return db.get_setting("gemini_model", "gemini-2.0-flash-exp-image-generation")
+    saved = (db.get_setting("gemini_model", DEFAULT_GEMINI_MODEL) or "").strip()
+    if not saved or saved in RETIRED_GEMINI_MODELS:
+        return DEFAULT_GEMINI_MODEL
+    return saved
 
 
 def _mask_key(key: str) -> str:

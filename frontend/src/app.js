@@ -16,7 +16,7 @@ const ALL_CHARS = [
 
 const state = {
   page: 'dashboard',
-  settings: { has_gemini_key: false, gemini_key_masked: '', gemini_model: 'gemini-2.0-flash-exp-image-generation', has_rembg: false, has_potrace: false },
+  settings: { has_gemini_key: false, gemini_key_masked: '', gemini_model: 'gemini-2.5-flash-image', has_rembg: false, has_potrace: false },
   samples: [],
   projects: [],
   activeProject: null,
@@ -994,7 +994,12 @@ function renderModals() {
           </div>
           <div class="field">
             <label>Gemini Image Model</label>
-            <input class="input" id="set-gemini-model" value="${esc(state.settings.gemini_model)}" />
+            <input class="input" id="set-gemini-model" list="gemini-models-list" value="${esc(state.settings.gemini_model)}" />
+            <datalist id="gemini-models-list">
+              <option value="gemini-2.5-flash-image"></option>
+              <option value="gemini-3.1-flash-lite-image"></option>
+            </datalist>
+            <span style="font-size:11px;color:var(--text-dim)">Recommended: <code>gemini-2.5-flash-image</code> or <code>gemini-3.1-flash-lite-image</code></span>
           </div>
           <div class="card" style="padding:12px 14px;margin-bottom:16px;background:rgba(255,255,255,0.03)">
             <div class="kv-row"><span>fontTools (.TTF / .OTF)</span><span class="badge badge-mint">Installed</span></div>

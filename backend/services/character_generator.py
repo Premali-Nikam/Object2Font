@@ -779,7 +779,7 @@ def generate_gemini_character(
     out_mask_path: str | Path,
     out_svg_path: str | Path,
     api_key: str,
-    model: str = "gemini-2.0-flash-exp-image-generation",
+    model: str = "gemini-2.5-flash-image",
     style: dict[str, Any] | None = None,
     settings: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
@@ -831,7 +831,19 @@ def generate_gemini_character(
     with httpx.Client(timeout=90.0) as client:
         resp = client.post(url, json=payload)
         if resp.status_code >= 400:
-            raise RuntimeError(f"Gemini API error ({resp.status_code}): {resp.text[:320]}")
+            err_msg = resp.text[:260]
+            try:
+                err_json = resp.json()
+                err_msg = err_json.get("error", {}).get("message") or err_msg
+            except Exception:
+                pass
+            if resp.status_code == 429:
+                raise RuntimeError(f"Gemini quota/rate limit reached (429): {err_msg}")
+            if resp.status_code == 404:
+                raise RuntimeError(
+                    f"Model '{model}' is not available (404). Open AI Settings and try 'gemini-2.5-flash-image' or 'gemini-3.1-flash-lite-image'."
+                )
+            raise RuntimeError(f"Gemini API error ({resp.status_code}): {err_msg}")
         data = resp.json()
 
     img_bytes: bytes | None = None
