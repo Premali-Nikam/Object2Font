@@ -19,7 +19,9 @@ from .models import database as db
 from .services.character_generator import (
     ALL_CHARSETS,
     char_category,
+    extract_material_profile,
     extract_shared_patches,
+    fetch_pollinations_material_texture,
     generate_gemini_character,
     generate_huggingface_character,
     generate_local_character,
@@ -565,6 +567,31 @@ def generate_characters(project_id: str, payload: GeneratePayload) -> dict[str, 
     pol_model = _get_pollinations_model()
     project_seed = (abs(hash(project_id)) % 900000) + 100
 
+    # For Pollinations.ai, fetch ONE rich AI material texture per batch (fast, rate-limit safe, 100% readable glyphs!)
+    pol_profile = None
+    pol_tex_path = None
+    if mode == "pollinations":
+        _, gen_dir, _ = _project_dirs(project_id)
+        pol_tex_path = gen_dir / "_pol_material.png"
+        try:
+            fetch_pollinations_material_texture(
+                style=style,
+                model=pol_model,
+                api_key=pol_key,
+                seed=project_seed,
+                out_path=pol_tex_path,
+            )
+            pol_profile = extract_material_profile([pol_tex_path])
+        except Exception as exc:
+            return {
+                "generated_count": 0,
+                "generated_chars": [],
+                "errors": [{"char": "POLLINATIONS", "error": str(exc)}],
+                "mode": mode,
+                "font": None,
+                "project": _decorate_project(prj),
+            }
+
     generated: list[str] = []
     errors: list[dict[str, str]] = []
 
@@ -596,6 +623,8 @@ def generate_characters(project_id: str, payload: GeneratePayload) -> dict[str, 
                     model=pol_model,
                     api_key=pol_key,
                     seed=project_seed,
+                    cached_texture_path=pol_tex_path,
+                    cached_profile=pol_profile,
                 )
             elif mode == "huggingface":
                 res = generate_huggingface_character(

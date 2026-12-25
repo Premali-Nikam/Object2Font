@@ -448,7 +448,7 @@ def extract_material_profile(ref_paths: list[str | Path]) -> dict[str, Any]:
 
         # Distance transform gives stroke thickness ratio
         dt = cv2.distanceTransform((crop_mask > 100).astype(np.uint8), cv2.DIST_L2, 3)
-        all_stroke_ratios.append(float(np.percentile(dt[fg], 88) * 2.0) / max(bw, bh))
+        all_stroke_ratios.append(min(0.45, (float(np.percentile(dt[fg], 88)) * 2.0) / max(bw, bh)))
 
         # Collect row colors to compute exact robust median vertical gradient
         ch, cw = crop_lab.shape[:2]
@@ -981,19 +981,33 @@ def _finalize_external_image(
     }
 
 
-def generate_pollinations_character(
-    char: str,
-    out_image_path: str | Path,
-    out_mask_path: str | Path,
-    out_svg_path: str | Path,
+def _build_material_texture_prompt(style: dict[str, Any] | None = None) -> str:
+    """Build a prompt for a dense, repeatable overhead material texture (which free diffusion models excel at)."""
+    style = style or {}
+    material = (style.get("material_label") or "sculptural physical objects").split("/")[0].strip().lower()
+    palette = style.get("palette") or []
+    color_words: list[str] = []
+    for p in palette[:4]:
+        name = _hex_to_color_name(p.get("hex", ""))
+        if name and name not in color_words:
+            color_words.append(name)
+    color_phrase = f" in {' and '.join(color_words[:2])}" if color_words else ""
+    return (
+        f"Overhead flat-lay wallpaper texture of many tightly packed overlapping {material}{color_phrase}, "
+        f"dense seamless pattern filling every corner edge to edge, macro studio lighting, photorealistic, "
+        f"no frame, no text, no single isolated object"
+    )
+
+
+def fetch_pollinations_material_texture(
     style: dict[str, Any] | None = None,
-    settings: dict[str, Any] | None = None,
     model: str = "flux",
     api_key: str = "",
     seed: int = 42,
-) -> dict[str, Any]:
-    """Generate a single object-letter image via Pollinations.ai (free cloud AI, no key required)."""
-    prompt = _build_text_to_image_prompt(char, style)
+    out_path: str | Path | None = None,
+) -> Path:
+    """Generate a single AI material texture via Pollinations.ai to synthesize a crisp, readable alphabet."""
+    prompt = _build_material_texture_prompt(style)
     encoded = quote(prompt, safe="")
     clean_model = (model or "flux").strip()
 
@@ -1013,23 +1027,76 @@ def generate_pollinations_character(
     with httpx.Client(timeout=90.0, follow_redirects=True) as client:
         resp = client.get(url, headers=headers)
         if resp.status_code == 429:
-            raise RuntimeError("Pollinations.ai public rate limit hit (429). Wait a moment or add an optional key in AI Settings.")
+            raise RuntimeError("Pollinations.ai public rate limit hit (429). Wait a moment or use Local Engine.")
         if resp.status_code >= 400:
             raise RuntimeError(f"Pollinations.ai error ({resp.status_code}): {resp.text[:220]}")
         ctype = (resp.headers.get("content-type") or "").lower()
         if "image" not in ctype or len(resp.content) < 512:
             raise RuntimeError("Pollinations.ai did not return an image. Please retry in a few seconds.")
 
-    return _finalize_external_image(
-        resp.content,
+    raw = Image.open(io.BytesIO(resp.content)).convert("RGBA")
+    if not (api_key and api_key.strip()):
+        # Trim the bottom watermark strip from anonymous Pollinations responses
+        w, h = raw.size
+        raw = raw.crop((0, 0, w, max(64, int(h * 0.88))))
+    target = Path(out_path) if out_path else Path("pollinations_texture.png")
+    target.parent.mkdir(parents=True, exist_ok=True)
+    raw.save(str(target), format="PNG")
+    return target
+
+
+def generate_pollinations_character(
+    char: str,
+    out_image_path: str | Path,
+    out_mask_path: str | Path,
+    out_svg_path: str | Path,
+    style: dict[str, Any] | None = None,
+    settings: dict[str, Any] | None = None,
+    model: str = "flux",
+    api_key: str = "",
+    seed: int = 42,
+    cached_texture_path: str | Path | None = None,
+    cached_profile: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Generate a guaranteed-readable object letter using an AI-generated Pollinations material texture.
+
+    Avoids text-to-image hallucinations on single glyphs by generating a rich flat-lay material
+    texture via Pollinations.ai and shaping every character with exact crisp typography masks,
+    organic edge displacement, 3D relief, and studio drop shadows.
+    """
+    settings = settings or {}
+    if cached_profile is not None:
+        profile = cached_profile
+    else:
+        tex_path = Path(cached_texture_path) if cached_texture_path else Path(out_image_path).with_name("_pol_material.png")
+        if not tex_path.exists() or cached_texture_path is None:
+            fetch_pollinations_material_texture(
+                style=style,
+                model=model,
+                api_key=api_key,
+                seed=seed,
+                out_path=tex_path,
+            )
+        profile = extract_material_profile([tex_path])
+
+    local_settings = dict(settings)
+    # Apply AI material texture cleanly via patch synthesis (or matcap if user forced it)
+    if str(local_settings.get("transfer_mode", "auto")).lower() == "auto":
+        local_settings["transfer_mode"] = "patch"
+
+    res = generate_local_character(
         char=char,
-        source_tag="pollinations",
+        ref_paths=[],
         out_image_path=out_image_path,
         out_mask_path=out_mask_path,
         out_svg_path=out_svg_path,
-        settings=settings,
-        trim_bottom_ratio=0.0 if (api_key and api_key.strip()) else 0.08,
+        style=style,
+        settings=local_settings,
+        variation_seed=seed,
+        cached_patches=profile,
     )
+    res["source"] = "pollinations"
+    return res
 
 
 def generate_huggingface_character(
